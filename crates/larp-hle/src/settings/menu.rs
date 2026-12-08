@@ -1288,6 +1288,14 @@ fn show_classic(s: &State) {
         show_controls(s);
         return;
     }
+    overlay::show(classic_panel(s));
+}
+
+/// The classic picture / untested panel as it stands: `show_classic`'s body,
+/// factored out so a test can inspect what the MFG row paints (its value, its
+/// tone) rather than only that the panel was shown.
+fn classic_panel(s: &State) -> Panel {
+    let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1315,13 +1323,17 @@ fn show_classic(s: &State) {
             // A start option, not a chrome row: its value is in the menu's own
             // file (#3405), read and named as the new look does.
             let i = mfg_start();
+            let n = super::extra::STARTS[i].values.len();
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let mut spans = vec![span(
                 LABEL_AT,
                 larp_core::i18n::text("look.start.mfg_unlocker.label"),
                 tone,
             )];
-            let editing = s.menu.edit.filter(|_| selected);
+            // A value left over from editing another row, out of this one's
+            // range (`act_on` keeps it from standing as this row's): it does
+            // not stand here either, so the row shows its own value.
+            let editing = s.menu.edit.filter(|e| selected && *e < n);
             let at = editing.unwrap_or_else(|| super::extra::current(s, i));
             let name = super::extra::name(super::extra::STARTS[i].values[at].1).to_owned();
             if super::extra::fixed(i) {
@@ -1470,10 +1482,10 @@ fn show_classic(s: &State) {
         larp_core::i18n::text("menu.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
+    Panel {
         columns: COLUMNS,
         rows,
-    });
+    }
 }
 
 #[cfg(test)]
@@ -1653,5 +1665,129 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod mfg_classic_tests {
+    use super::*;
+    use std::sync::PoisonError;
+
+    /// These tests read and write `LARP_MFG_UNLOCKER`; hold this so two of
+    /// them do not race over the process environment.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ENV.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A picture-page state with no options: the MFG row is the picture page's
+    /// own first row (`on_page` prepends it), so the default cursor selects it.
+    fn state(dir: &std::path::Path) -> super::super::State {
+        super::super::State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Menu {
+                values: Some(std::collections::BTreeMap::new()),
+                ..Menu::default()
+            },
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    /// A value left over from editing another row, out of the MFG row's range
+    /// (`Some(5)` against a two-value option): the panel paints without
+    /// panicking and shows the row's own value (`act_on` keeps that same value
+    /// from standing, so `show_classic` must too, via the same range guard).
+    #[test]
+    fn an_out_of_range_edit_on_the_mfg_row_paints_the_rows_own_value() {
+        let _s = serial();
+        let dir = std::env::temp_dir().join(format!("larp-mfg-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = state(&dir);
+        let i = super::mfg_start();
+        // The MFG row's own value (the default, since the file is empty).
+        let own = super::super::extra::current(&s, i);
+        assert!(own < super::super::extra::STARTS[i].values.len(), "its own value is in range");
+        // An out-of-range edit left over from another row would index the
+        // value list out of bounds; the range guard drops it to the row's own.
+        s.menu.edit = Some(super::super::extra::STARTS[i].values.len());
+        let panel = classic_panel(&s);
+        let label = larp_core::i18n::text("look.start.mfg_unlocker.label");
+        let mfg = panel
+            .rows
+            .iter()
+            .find(|r| r.spans.iter().any(|sp| sp.column == LABEL_AT && sp.text == label))
+            .expect("the MFG row is painted");
+        let value = mfg.spans.iter().find(|sp| sp.column == VALUE_AT).expect("the MFG row carries its value");
+        let expected = super::super::extra::name(super::super::extra::STARTS[i].values[own].1);
+        assert_eq!(mfg.band, Band::Selected, "the row is the selected one");
+        assert_eq!(value.text, expected, "the out-of-range edit shows the row's own value, not it");
+        assert!(!value.text.contains('<'), "an out-of-range edit is not shown as editing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Driving the MFG row through `act_on` (CONFIRM, RIGHT, CONFIRM) keeps
+    /// "on" in the menu's own file, where a fresh read finds it; BACK cancels
+    /// the edit and writes nothing; a value fixed by the environment is
+    /// shown, not changed.
+    #[test]
+    fn the_mfg_row_edits_its_value_into_the_menu_file() {
+        let _s = serial();
+        // SAFETY: this test holds `serial`, so no other test reads or writes
+        // this variable at the same time.
+        unsafe {
+            std::env::remove_var("LARP_MFG_UNLOCKER");
+        }
+        let dir = std::env::temp_dir().join(format!("larp-mfg-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let i = super::mfg_start();
+        let file = dir.join("menu_style.ini");
+
+        // CONFIRM opens the edit, RIGHT cycles to the next value, CONFIRM keeps
+        // it: the value is written to the menu's own file.
+        let mut s = state(&dir);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(super::super::extra::current(&s, i)), "CONFIRM opens the edit at the row's own value");
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.edit.is_none(), "CONFIRM closes the edit");
+        let on_disk = std::fs::read_to_string(&file).expect("the menu file is written");
+        assert!(on_disk.contains(&format!("mfg_unlocker = {}", super::super::extra::STARTS[i].values[1].0)), "a reopen reads {on_disk:?}");
+        // A freshly reopened state (its own read of the file) sees it too.
+        let reopened = {
+            let mut s = state(&dir);
+            s.menu.values = None;
+            super::super::extra::current(&s, i)
+        };
+        assert_eq!(reopened, 1, "the kept value survives a reopen of the file");
+
+        // BACK cancels an open edit and writes nothing.
+        let mut s = state(&dir);
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.edit.is_some());
+        let before = std::fs::read_to_string(&dir.join("menu_style.ini")).ok();
+        act_on(&mut s, BACK);
+        assert!(s.menu.edit.is_none(), "BACK cancels the edit");
+        let after = std::fs::read_to_string(&dir.join("menu_style.ini")).ok();
+        assert_eq!(before, after, "BACK writes nothing new");
+
+        // A value fixed by the environment is shown, not changed: CONFIRM sets
+        // the note and leaves the edit out, so no value is written.
+        unsafe {
+            std::env::set_var("LARP_MFG_UNLOCKER", "1");
+        }
+        let mut s = state(&dir);
+        s.menu.values = Some(std::collections::BTreeMap::new());
+        assert!(super::super::extra::fixed(i), "the environment fixes the value");
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.edit.is_none(), "a fixed value does not open the edit");
+        assert!(s.menu.note.is_some(), "the fixed value is noted, not changed");
+        unsafe {
+            std::env::remove_var("LARP_MFG_UNLOCKER");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
